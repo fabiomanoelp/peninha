@@ -12,6 +12,7 @@ Para gerar o executável, use o gerar_exe.bat.
 """
 import base64
 import hashlib
+import io
 import json
 import math
 import os
@@ -19,17 +20,25 @@ import queue
 import random
 import sqlite3
 import sys
+import struct
+import tempfile
+import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
 import uuid
 from datetime import datetime
-from tkinter import messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog
 
 import paho.mqtt.client as mqtt
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+try:  # para enviar e mostrar imagens; sem ele, o resto do programa funciona normalmente
+    from PIL import Image, ImageGrab, ImageOps, ImageTk
+except ImportError:
+    Image = None
 
 # ---------------------------------------------------------------- ajustes
 NOME = "Peninha"
@@ -59,8 +68,15 @@ PASTA = _pasta_dados()
 os.makedirs(PASTA, exist_ok=True)
 ARQ_CONFIG = os.path.join(PASTA, "config.json")
 ARQ_BANCO = os.path.join(PASTA, "historico.db")
+ARQ_SOM = os.path.join(PASTA, "notificacao.wav")
 
 MAX_TEXTO = 5000
+
+# imagens: vão em JPEG reduzido, para passar rápido pelo servidor de mensagens
+TEXTO_IMAGEM = "[imagem]"  # o texto que acompanha a imagem: é o que o Recados antigo mostra
+IMG_LADO_MAX = 1280
+IMG_BYTES_MAX = 250_000
+IMG_MINIATURA = 240
 
 # tamanho da letra da conversa
 FONTE_PADRAO = 10
@@ -127,6 +143,37 @@ def tema_do_windows():
         return "claro"
 
 
+# ---------------------------------------------------------------- som de notificação
+def _gerar_som():
+    """Monta um "plim" de duas notas (WAV 16 bits, mono) — não precisa de arquivo junto com o programa."""
+    taxa = 22050
+    amostras = []
+    for freq, dur in ((880.0, 0.12), (1318.5, 0.28)):  # Lá, depois Mi mais agudo
+        n = int(taxa * dur)
+        for i in range(n):
+            t = i / taxa
+            envelope = min(1.0, i / (taxa * 0.005)) * math.exp(-t * 9)  # ataque curtinho, some devagar
+            v = math.sin(2 * math.pi * freq * t) + 0.25 * math.sin(4 * math.pi * freq * t)
+            amostras.append(int(max(-1.0, min(1.0, v * envelope * 0.45)) * 32767))
+    dados = struct.pack(f"<{len(amostras)}h", *amostras)
+    cabecalho = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(dados), b"WAVE", b"fmt ", 16, 1, 1,
+                            taxa, taxa * 2, 2, 16, b"data", len(dados))
+    return cabecalho + dados
+
+
+def tocar_som(root):
+    """Toca o som de notificação sem travar a janela. Se não der, usa o bipe padrão."""
+    try:
+        import winsound
+        if not os.path.exists(ARQ_SOM):
+            with open(ARQ_SOM, "wb") as f:
+                f.write(_gerar_som())
+        threading.Thread(target=winsound.PlaySound, args=(ARQ_SOM, winsound.SND_FILENAME | winsound.SND_NODEFAULT),
+                         daemon=True).start()
+    except Exception:
+        root.bell()
+
+
 # ---------------------------------------------------------------- segurança
 def derivar(sala: str, senha: str):
     """Transforma sala+senha em uma chave de criptografia e um canal secreto."""
@@ -164,30 +211,35 @@ class Historico:
             "id TEXT PRIMARY KEY, topico TEXT, autor TEXT, nome TEXT, texto TEXT, ts REAL)"
         )
         self.con.execute("CREATE INDEX IF NOT EXISTS idx_top_ts ON mensagens(topico, ts)")
+        colunas = [c[1] for c in self.con.execute("PRAGMA table_info(mensagens)")]
+        if "imagem" not in colunas:  # histórico de antes das imagens
+            self.con.execute("ALTER TABLE mensagens ADD COLUMN imagem BLOB")
         self.con.commit()
+
+    CAMPOS = ("id", "autor", "nome", "texto", "ts", "imagem")
 
     def salvar(self, m, topico) -> bool:
         """Guarda a mensagem. Devolve True se ela ainda não existia."""
         cur = self.con.execute(
-            "INSERT OR IGNORE INTO mensagens (id, topico, autor, nome, texto, ts) VALUES (?,?,?,?,?,?)",
-            (m["id"], topico, m["autor"], m["nome"], m["texto"], m["ts"]),
+            "INSERT OR IGNORE INTO mensagens (id, topico, autor, nome, texto, ts, imagem) VALUES (?,?,?,?,?,?,?)",
+            (m["id"], topico, m["autor"], m["nome"], m["texto"], m["ts"], m.get("imagem")),
         )
         self.con.commit()
         return cur.rowcount == 1
 
     def ultimas(self, topico, qtd=300):
         linhas = self.con.execute(
-            "SELECT id, autor, nome, texto, ts FROM mensagens WHERE topico=? ORDER BY ts DESC LIMIT ?",
+            "SELECT id, autor, nome, texto, ts, imagem FROM mensagens WHERE topico=? ORDER BY ts DESC LIMIT ?",
             (topico, qtd),
         ).fetchall()
-        return [dict(zip(("id", "autor", "nome", "texto", "ts"), l)) for l in reversed(linhas)]
+        return [dict(zip(self.CAMPOS, l)) for l in reversed(linhas)]
 
     def desde(self, topico, ts, qtd=200):
         linhas = self.con.execute(
-            "SELECT id, autor, nome, texto, ts FROM mensagens WHERE topico=? AND ts>? ORDER BY ts LIMIT ?",
+            "SELECT id, autor, nome, texto, ts, imagem FROM mensagens WHERE topico=? AND ts>? ORDER BY ts LIMIT ?",
             (topico, ts, qtd),
         ).fetchall()
-        return [dict(zip(("id", "autor", "nome", "texto", "ts"), l)) for l in linhas]
+        return [dict(zip(self.CAMPOS, l)) for l in linhas]
 
     def ultimo_ts(self, topico):
         r = self.con.execute("SELECT MAX(ts) FROM mensagens WHERE topico=?", (topico,)).fetchone()
@@ -263,10 +315,48 @@ def msg_valida(m):
 
 
 def limpar_msg(m):
-    return {
+    """Mensagem como chegou da rede -> como é guardada (a imagem vira bytes)."""
+    r = {
         "id": m["id"], "autor": m["autor"], "nome": m["nome"][:40],
         "texto": m["texto"][:MAX_TEXTO], "ts": float(m["ts"]),
     }
+    img = m.get("imagem")
+    if isinstance(img, str) and len(img) <= IMG_BYTES_MAX * 2:
+        try:
+            r["imagem"] = base64.b64decode(img, validate=True)
+        except ValueError:
+            pass
+    return r
+
+
+def para_rede(m):
+    """Mensagem guardada -> como vai pela rede (a imagem vira texto base64)."""
+    r = {k: v for k, v in m.items() if k != "imagem"}
+    if m.get("imagem"):
+        r["imagem"] = base64.b64encode(m["imagem"]).decode()
+    return r
+
+
+def preparar_imagem(origem):
+    """Abre a imagem (arquivo ou imagem da área de transferência) e devolve um JPEG pequeno o bastante para enviar."""
+    img = origem if isinstance(origem, Image.Image) else Image.open(origem)
+    img = ImageOps.exif_transpose(img)  # foto de celular "deitada" fica em pé
+    if img.mode in ("RGBA", "LA", "P"):  # fundo transparente vira branco
+        img = img.convert("RGBA")
+        fundo = Image.new("RGB", img.size, "white")
+        fundo.paste(img, mask=img.getchannel("A"))
+        img = fundo
+    img = img.convert("RGB")
+    lado = IMG_LADO_MAX
+    while True:
+        copia = img.copy()
+        copia.thumbnail((lado, lado))
+        for qualidade in (85, 75, 65, 55):
+            saida = io.BytesIO()
+            copia.save(saida, "JPEG", quality=qualidade, optimize=True)
+            if saida.tell() <= IMG_BYTES_MAX:
+                return saida.getvalue()
+        lado = int(lado * 0.75)
 
 
 # ---------------------------------------------------------------- tela de configuração
@@ -594,6 +684,7 @@ class App:
         self._ult_dig = ""
         self._limpar_preview = None
         self._ultimo_ts_mostrado = 0
+        self._fotos = []  # miniaturas na tela (o Tk apaga a imagem se ninguém guardar a referência)
 
         # fontes da conversa: mudar o tamanho delas atualiza a tela na hora
         self.f_texto = tkfont.Font(family="Segoe UI")
@@ -624,6 +715,12 @@ class App:
         opcoes.add_command(label="Trocar meu nome", command=self.trocar_nome)
         opcoes.add_command(label="Trocar sala / senha", command=self.trocar_sala)
         opcoes.add_separator()
+        self.var_som = tk.BooleanVar(value=cfg.get("som", True))
+        opcoes.add_checkbutton(label="Som de notificação", variable=self.var_som, command=self._mudou_som)
+        self.var_som_sempre = tk.BooleanVar(value=cfg.get("som_sempre", False))
+        opcoes.add_checkbutton(label="Tocar som mesmo com a janela em uso", variable=self.var_som_sempre,
+                               command=lambda: self._salvar_opcao("som_sempre", self.var_som_sempre.get()))
+        opcoes.add_separator()
         opcoes.add_command(label="Apagar histórico deste computador", command=self.apagar_historico)
         menu.add_cascade(label="Opções", menu=opcoes)
         exibir = tk.Menu(menu, tearoff=0)
@@ -642,8 +739,13 @@ class App:
         self.var_abertura = tk.BooleanVar(value=cfg.get("abertura", True))
         exibir.add_checkbutton(label="Animação de abertura", variable=self.var_abertura,
                                command=lambda: self._salvar_opcao("abertura", self.var_abertura.get()))
+        exibir.add_separator()
+        self.var_topo = tk.BooleanVar(value=cfg.get("topo", False))
+        exibir.add_checkbutton(label="Sempre no topo", accelerator="Ctrl+T", variable=self.var_topo,
+                               command=self._mudou_topo)
         menu.add_cascade(label="Exibir", menu=exibir)
         root.config(menu=menu)
+        root.attributes("-topmost", self.var_topo.get())
 
         # ---- rodapé (empacotado antes da lista para não sumir ao encolher)
         self.rodape = tk.Frame(root, padx=px(8), pady=px(8))
@@ -660,6 +762,10 @@ class App:
         self.btn_enviar = tk.Button(self.linha_envio, text="Enviar", command=self.enviar, fg="white",
                                     relief="flat", font=("Segoe UI", 10), padx=px(14), cursor="hand2")
         self.btn_enviar.pack(side="right", fill="y", padx=(px(8), 0))
+        self.btn_imagem = tk.Button(self.linha_envio, text="+", command=self.escolher_imagem, fg="white",
+                                    relief="flat", font=("Segoe UI", 11, "bold"), padx=px(8), cursor="hand2")
+        if Image:
+            self.btn_imagem.pack(side="right", fill="y", padx=(px(6), 0))
         self.caixa = tk.Text(self.linha_envio, height=1, width=1, wrap="word", font=self.f_texto, relief="flat",
                              bd=0, highlightthickness=1, padx=px(6), pady=px(6))
         self.caixa.pack(side="left", fill="both", expand=True)
@@ -699,6 +805,12 @@ class App:
             root.bind(tecla, lambda e: self.mudar_fonte(-1))
         for tecla in ("<Control-0>", "<Control-KP_0>"):
             root.bind(tecla, lambda e: self.mudar_fonte(None))
+        self.caixa.bind("<<Paste>>", self._colar)
+        self.caixa.bind("<Button-3>", lambda e: self._menu_contexto(e, editavel=True))
+        self.lista.bind("<Button-3>", lambda e: self._menu_contexto(e, editavel=False))
+        for tecla in ("<Control-t>", "<Control-T>"):  # também na caixa: lá o Ctrl+T troca letras de lugar
+            for w in (root, self.caixa):
+                w.bind(tecla, self.alternar_topo)
         for w in (self.lista, self.caixa):  # Ctrl + rodinha do mouse (sem rolar a conversa junto)
             w.bind("<Control-MouseWheel>", lambda e: self.mudar_fonte(+1 if e.delta > 0 else -1) or "break")
 
@@ -766,9 +878,18 @@ class App:
                 desde = float(d.get("desde", 0))
             except (TypeError, ValueError):
                 return
-            msgs = self.hist.desde(self.cfg["topico"], desde)
-            for i in range(0, len(msgs), 20):
-                self.con.enviar({"tipo": "lote", "para": autor, "msgs": msgs[i:i + 20]})
+            # em lotes de até 20 mensagens; com imagens, lotes menores para não ficarem pesados demais
+            lote, peso = [], 0
+            for m in self.hist.desde(self.cfg["topico"], desde):
+                m = para_rede(m)
+                p = len(m["texto"]) + len(m.get("imagem", ""))
+                if lote and (len(lote) >= 20 or peso + p > IMG_BYTES_MAX * 2):
+                    self.con.enviar({"tipo": "lote", "para": autor, "msgs": lote})
+                    lote, peso = [], 0
+                lote.append(m)
+                peso += p
+            if lote:
+                self.con.enviar({"tipo": "lote", "para": autor, "msgs": lote})
 
         elif tipo == "lote" and d.get("para") == meu and isinstance(d.get("msgs"), list):
             novas = 0
@@ -792,11 +913,7 @@ class App:
         texto = self.caixa.get("1.0", "end-1c").strip()
         if not texto:
             return
-        m = {"tipo": "msg", "id": uuid.uuid4().hex, "autor": self.cfg["id"], "nome": self.cfg["nome"],
-             "texto": texto[:MAX_TEXTO], "ts": time.time()}
-        self.hist.salvar(limpar_msg(m), self.cfg["topico"])
-        self.mostrar(limpar_msg(m))
-        self.con.enviar(m)  # se estiver sem internet, sai assim que voltar
+        self._publicar(texto[:MAX_TEXTO])
         self.caixa.delete("1.0", "end")
         self._ajustar_caixa()
         self._ult_dig = ""
@@ -804,6 +921,71 @@ class App:
             self.mascote.acordar()
             self.mascote.pular()
         self.con.enviar({"tipo": "digitando", "autor": self.cfg["id"], "nome": self.cfg["nome"], "texto": ""}, qos=0)
+
+    def _publicar(self, texto, imagem=None):
+        m = {"tipo": "msg", "id": uuid.uuid4().hex, "autor": self.cfg["id"], "nome": self.cfg["nome"],
+             "texto": texto, "ts": time.time()}
+        if imagem:
+            m["imagem"] = base64.b64encode(imagem).decode()
+        self.hist.salvar(limpar_msg(m), self.cfg["topico"])
+        self.mostrar(limpar_msg(m))
+        self.con.enviar(m)  # se estiver sem internet, sai assim que voltar
+
+    def escolher_imagem(self):
+        arqs = filedialog.askopenfilenames(
+            parent=self.root, title="Enviar imagem",
+            filetypes=[("Imagens", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"), ("Todos os arquivos", "*.*")])
+        for arq in arqs:
+            self.enviar_imagem(arq)
+
+    def enviar_imagem(self, origem):
+        try:
+            dados = preparar_imagem(origem)
+        except Exception:
+            messagebox.showwarning(NOME, "Não consegui abrir essa imagem.", parent=self.root)
+            return
+        self._publicar(TEXTO_IMAGEM, dados)
+        if self.mascote:
+            self.mascote.acordar()
+            self.mascote.pular()
+
+    def _imagem_copiada(self):
+        """O que tem de imagem na área de transferência: uma imagem (print), arquivos de imagem copiados, ou nada."""
+        if not Image:
+            return None
+        try:
+            conteudo = ImageGrab.grabclipboard()
+        except Exception:
+            return None
+        if isinstance(conteudo, Image.Image):
+            return [conteudo]
+        if isinstance(conteudo, list):
+            arqs = [a for a in conteudo if os.path.splitext(a)[1].lower()
+                    in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")]
+            return arqs or None
+        return None
+
+    def _colar(self, _=None):
+        """Ctrl+V: se tiver imagem copiada, pergunta se envia; senão, cola o texto normalmente."""
+        imagens = self._imagem_copiada()
+        if not imagens:
+            return None
+        qtd = "esta imagem" if len(imagens) == 1 else f"estas {len(imagens)} imagens"
+        if messagebox.askyesno(NOME, f"Enviar {qtd}?", parent=self.root):
+            for img in imagens:
+                self.enviar_imagem(img)
+        self.caixa.focus_set()
+        return "break"
+
+    def _abrir_imagem(self, m):
+        """Abre a imagem em tamanho real no visualizador do Windows."""
+        arq = os.path.join(tempfile.gettempdir(), f"peninha_{m['id']}.jpg")
+        try:
+            with open(arq, "wb") as f:
+                f.write(m["imagem"])
+            os.startfile(arq)
+        except Exception:
+            messagebox.showwarning(NOME, "Não consegui abrir a imagem.", parent=self.root)
 
     def ao_digitar(self, _=None):
         self._ajustar_caixa()
@@ -831,15 +1013,44 @@ class App:
         self.lista.config(state="normal")
         self.lista.insert("end", m["nome"], (lado, lado + "_nome"))
         self.lista.insert("end", "  " + hora + "\n", (lado, "hora"))
-        self.lista.insert("end", m["texto"] + "\n", (lado, "texto"))
+        foto = self._miniatura(m.get("imagem"))
+        if foto:
+            marca = "img_" + m["id"]  # clicar na miniatura abre a imagem inteira
+            ini = self.lista.index("end-1c")
+            self.lista.image_create("end", image=foto, pady=px(2))
+            self.lista.tag_add(lado, ini)
+            self.lista.tag_add(marca, ini)
+            self.lista.tag_bind(marca, "<Button-1>", lambda e, m=m: self._abrir_imagem(m))
+            self.lista.tag_bind(marca, "<Enter>", lambda e: self.lista.config(cursor="hand2"))
+            self.lista.tag_bind(marca, "<Leave>", lambda e: self.lista.config(cursor="arrow"))
+            self.lista.insert("end", "\n", (lado, "texto"))
+        if not foto or m["texto"] != TEXTO_IMAGEM:
+            self.lista.insert("end", m["texto"] + "\n", (lado, "texto"))
         self.lista.config(state="disabled")
         self.lista.see("end")
+
+    def _miniatura(self, dados):
+        """Imagem pequena para mostrar na conversa (None se não tiver imagem ou não der para abrir)."""
+        if not dados or not Image:
+            return None
+        try:
+            img = Image.open(io.BytesIO(dados))
+            img.thumbnail((px(IMG_MINIATURA), px(IMG_MINIATURA)))
+            foto = ImageTk.PhotoImage(img, master=self.root)
+        except Exception:
+            return None
+        self._fotos.append(foto)
+        return foto
 
     def recarregar(self):
         self.lista.config(state="normal")
         self.lista.delete("1.0", "end")
         self.lista.config(state="disabled")
         self._ultimo_ts_mostrado = 0
+        self._fotos.clear()
+        for marca in self.lista.tag_names():
+            if marca.startswith("img_"):
+                self.lista.tag_delete(marca)
         msgs = self.hist.ultimas(self.cfg["topico"])
         if not msgs:
             self.lista.config(state="normal")
@@ -877,7 +1088,8 @@ class App:
         self.lbl_quem.configure(bg=c["topo"])
         self.rodape.configure(bg=c["rodape"])
         self.linha_envio.configure(bg=c["rodape"])
-        self.btn_enviar.configure(bg=c["botao"], activebackground=c["botao_ativo"], activeforeground="white")
+        for b in (self.btn_enviar, self.btn_imagem):
+            b.configure(bg=c["botao"], activebackground=c["botao_ativo"], activeforeground="white")
         self.caixa.configure(bg=c["caixa"], fg=c["texto"], insertbackground=c["texto"],
                              highlightbackground=c["borda"], highlightcolor=c["borda_foco"],
                              selectbackground=c["selecao"], selectforeground=c["texto"])
@@ -965,6 +1177,52 @@ class App:
         self._salvar_opcao("mascote", self.var_mascote.get())
         self._atualizar_mascote()
 
+    def _mudou_som(self):
+        self._salvar_opcao("som", self.var_som.get())
+        if self.var_som.get():  # ao ligar, toca uma vez para a pessoa ouvir como é
+            tocar_som(self.root)
+
+    def _menu_contexto(self, e, editavel):
+        """Menu do botão direito: recortar/copiar/colar na caixa, copiar na conversa."""
+        w = e.widget
+        tem_selecao = bool(w.tag_ranges("sel"))
+        try:
+            tem_colar = bool(self.root.clipboard_get())
+        except tk.TclError:
+            tem_colar = False
+        if editavel and not tem_colar:
+            tem_colar = bool(self._imagem_copiada())
+        estado =lambda ok: "normal" if ok else "disabled"
+        m = tk.Menu(self.root, tearoff=0)
+        if editavel:
+            w.focus_set()
+            m.add_command(label="Recortar", accelerator="Ctrl+X", state=estado(tem_selecao),
+                          command=lambda: (w.event_generate("<<Cut>>"), self.ao_digitar()))
+        m.add_command(label="Copiar", accelerator="Ctrl+C", state=estado(tem_selecao),
+                      command=lambda: w.event_generate("<<Copy>>"))
+        if editavel:
+            m.add_command(label="Colar", accelerator="Ctrl+V", state=estado(tem_colar),
+                          command=lambda: (w.event_generate("<<Paste>>"), self.ao_digitar()))
+            if Image:
+                m.add_command(label="Enviar imagem…", command=self.escolher_imagem)
+        m.add_separator()
+        m.add_command(label="Selecionar tudo", accelerator="Ctrl+A",
+                      command=lambda: w.tag_add("sel", "1.0", "end-1c"))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+        return "break"
+
+    def alternar_topo(self, _=None):
+        self.var_topo.set(not self.var_topo.get())
+        self._mudou_topo()
+        return "break"
+
+    def _mudou_topo(self):
+        self.root.attributes("-topmost", self.var_topo.get())
+        self._salvar_opcao("topo", self.var_topo.get())
+
     def _atualizar_mascote(self):
         """Mostra a Peninha só se ela couber sem apertar a caixa de texto."""
         if not self.mascote:
@@ -978,11 +1236,12 @@ class App:
             self.mascote.canvas.pack_forget()
 
     def avisar(self):
+        if self.var_som.get() and (not self.focado or self.var_som_sempre.get()):
+            tocar_som(self.root)
         if self.focado:
             return
         self.nao_lidas += 1
         self.root.title(f"({self.nao_lidas}) {NOME}")
-        self.root.bell()
         try:  # pisca o ícone na barra de tarefas (Windows)
             import ctypes
             hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
@@ -1007,7 +1266,7 @@ class App:
     def trocar_sala(self):
         novo = pedir_config(self.root, self.cfg)
         if novo:
-            for chave in ("fonte", "tema", "mascote", "abertura", "janela"):  # preferências continuam
+            for chave in ("fonte", "tema", "mascote", "abertura", "janela", "som", "som_sempre", "topo"):  # preferências continuam
                 if chave in self.cfg:
                     novo[chave] = self.cfg[chave]
             self.cfg = novo

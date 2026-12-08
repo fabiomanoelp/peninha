@@ -35,7 +35,7 @@ if not exist "%PY%" if not "%PY%"=="python" (
 rem ---------- 2. Dependencias ----------
 echo  [1/2] Instalando o que o programa precisa...
 "%PY%" -m pip install --quiet --upgrade pip
-"%PY%" -m pip install --quiet paho-mqtt cryptography pyinstaller
+"%PY%" -m pip install --quiet paho-mqtt cryptography pillow pyinstaller
 if errorlevel 1 (
     echo  Erro ao instalar as dependencias. Verifique a internet e tente de novo.
     pause

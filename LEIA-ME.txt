@@ -28,7 +28,11 @@ USAR
      - Senha     -> a MESMA nos dois (mínimo 6 caracteres)
 4. Pronto. Enter envia, Shift+Enter pula linha.
    O outro vê o texto enquanto você digita.
-   Mensagem nova com a janela minimizada: apita e pisca na barra de tarefas.
+   Imagens: clique no botão "+" ao lado do Enviar, ou copie uma imagem
+   (ou um print) e aperte Ctrl+V na caixa de texto. Clique na imagem da
+   conversa para ver em tamanho real.
+   Mensagem nova com a janela em segundo plano: toca um "plim" e pisca na
+   barra de tarefas.
 
 A PENINHA (o mascote)
 Ela fica ao lado da caixa de texto: pisca, olha em volta, fica de olho no
@@ -41,6 +45,13 @@ MENU "EXIBIR"
 - Modo claro / modo escuro
 - Mostrar a Peninha (liga/desliga o mascote)
 - Animação de abertura (liga/desliga; um clique na abertura também pula)
+- Sempre no topo: a janela fica por cima das outras (atalho Ctrl + T)
+
+MENU "OPÇÕES"
+- Som de notificação: liga/desliga o "plim" quando chega mensagem
+  com a janela em segundo plano
+- Tocar som mesmo com a janela em uso: toca o "plim" em toda mensagem
+  nova, mesmo com você olhando a conversa (vem desligado)
 A janela pode ter qualquer tamanho: tudo se ajusta, e ela abre do jeito
 que você deixou da última vez.
 

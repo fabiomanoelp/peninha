@@ -11,8 +11,10 @@ O computador de quem recebe **não precisa ter Python**.
 - **Criptografia:** as mensagens passam por um servidor MQTT público, mas vão cifradas com a senha da sala. Quem não tem a senha não consegue ler.
 - **Digitação ao vivo:** o outro lado vê o texto enquanto você escreve.
 - **Mensagens perdidas recuperadas:** se um PC estava desligado, ao abrir ele busca no outro o que perdeu (desde que o outro esteja com o Peninha aberto).
+- **Imagens:** envie pelo botão **+** ou colando com `Ctrl + V` (print ou imagem copiada). Elas vão reduzidas, também criptografadas, e ficam no histórico. Clique na miniatura para abrir em tamanho real.
 - **Histórico local** salvo no próprio computador.
-- **Notificações:** quando chega mensagem com a janela minimizada, o programa apita e pisca na barra de tarefas.
+- **Notificações:** quando chega mensagem com a janela em segundo plano, o programa toca um som de notificação (dá para desligar) e pisca na barra de tarefas. Opcionalmente, o som toca em toda mensagem nova, mesmo com a janela em uso.
+- **Sempre no topo:** opção para a janela ficar por cima das outras.
 - **Interface ajustável:** modo claro/escuro, tamanho da letra e janela redimensionável. O programa lembra como você deixou a janela.
 - **Compatível com o antigo Recados:** o Peninha conversa com quem ainda usa o Recados, na mesma sala e com a mesma senha.
 
@@ -36,11 +38,13 @@ Clique nela para cutucar.
 | --- | --- |
 | `Enter` | Envia a mensagem |
 | `Shift + Enter` | Pula linha |
+| `Ctrl + V` com imagem copiada | Envia a imagem (pede confirmação) |
 | `Ctrl +` / `Ctrl -` / `Ctrl 0` | Aumenta, diminui ou restaura o tamanho da letra |
 | `Ctrl + rodinha do mouse` | Ajusta o tamanho da letra |
+| `Ctrl + T` | Liga ou desliga "Sempre no topo" |
 
-No menu **Opções** você troca o nome, a sala ou a senha e apaga o histórico.
-No menu **Exibir** você liga ou desliga o modo escuro, a mascote e a animação de abertura.
+No menu **Opções** você troca o nome, a sala ou a senha, liga ou desliga o som de notificação e apaga o histórico.
+No menu **Exibir** você liga ou desliga o modo escuro, a mascote, a animação de abertura e o "Sempre no topo".
 
 ### Dicas
 
@@ -60,12 +64,12 @@ No menu **Exibir** você liga ou desliga o modo escuro, a mascote e a animação
 Pré-requisito: Windows. Se o computador não tiver Python, o próprio script baixa e instala.
 
 1. Abra a pasta `codigo` e dê dois cliques em `gerar_exe.bat`.
-2. O script instala as dependências (`paho-mqtt`, `cryptography` e `pyinstaller`) e gera o `Peninha.exe` na pasta raiz do projeto.
+2. O script instala as dependências (`paho-mqtt`, `cryptography`, `pillow` e `pyinstaller`) e gera o `Peninha.exe` na pasta raiz do projeto.
 
 Para rodar direto pelo código:
 
 ```bash
-pip install paho-mqtt cryptography
+pip install paho-mqtt cryptography pillow
 python codigo/peninha.py
 ```
 
@@ -95,4 +99,4 @@ Peninha/
 
 ## Tecnologias
 
-Python · Tkinter · paho-mqtt · cryptography · SQLite · PyInstaller
+Python · Tkinter · paho-mqtt · cryptography · Pillow · SQLite · PyInstaller
